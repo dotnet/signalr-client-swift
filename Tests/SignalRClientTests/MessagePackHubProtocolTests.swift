@@ -32,6 +32,37 @@ class MessagePackHubProtocolTests: XCTestCase {
         }
     }
 
+    func testParseMessagesRejectsDeeplyNestedFrame() throws {
+        var payload = Data(repeating: 0x91, count: 65)
+        payload.append(0xc0)
+        let input = try BinaryMessageFormat.write(payload)
+        let binder = TestInvocationBinder(binderTypes: [Int.self])
+
+        XCTAssertThrowsError(
+            try MessagePackHubProtocol().parseMessages(input: .data(input), binder: binder)
+        ) { error in
+            guard case .some(.nestingTooDeep(64)) = error as? MsgpackDecodingError else {
+                XCTFail("Unexpected error: \(error)")
+                return
+            }
+        }
+    }
+
+    func testParseMessagesRejectsExcessiveArrayLength() throws {
+        let payload = Data([0xdd, 0x00, 0x00, 0x01, 0x00, 0xc1])
+        let input = try BinaryMessageFormat.write(payload)
+        let binder = TestInvocationBinder(binderTypes: [Int.self])
+
+        XCTAssertThrowsError(
+            try MessagePackHubProtocol().parseMessages(input: .data(input), binder: binder)
+        ) { error in
+            guard case .some(.corruptMessage) = error as? MsgpackDecodingError else {
+                XCTFail("Unexpected error: \(error)")
+                return
+            }
+        }
+    }
+
     func testParseStreamInvocationMessage() throws {
         let data = Data([
             0x96, 0x04, 0x80, 0xa3, 0x78, 0x79, 0x7a, 0xa6, 0x6d, 0x65, 0x74,
