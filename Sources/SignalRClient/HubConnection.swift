@@ -20,6 +20,7 @@ public actor HubConnection {
     private let keepAliveScheduler: TimeScheduler
     private let serverTimeoutScheduler: TimeScheduler
     private let statefulReconnectBufferSize: Int
+    private let refreshBeforeExpiration: TimeInterval? // nil when automatic authentication refresh is disabled
 
     private var connectionStarted: Bool = false
     private var receivedHandshakeResponse: Bool = false
@@ -33,11 +34,15 @@ public actor HubConnection {
     private var closedHandlers: [(Error?) async -> Void] = []
     private var reconnectingHandlers: [(Error?) async -> Void] = []
     private var reconnectedHandlers: [() async -> Void] = []
+    private var authenticationRefreshedHandlers: [(TimeInterval?) async -> Void] = []
+    private var authenticationRefreshFailedHandlers: [(Error) async -> Void] = []
 
     private var stopTask: Task<Void, Never>?
     private var startTask: Task<Void, Error>?
     private var startSuccessfully = false
     private var reconnectDelayTask: Task<Void, Never>?
+    private var authenticationRefreshTask: Task<Void, Never>?
+    private var connectionGeneration = 0
 
     internal init(connection: ConnectionProtocol,
                   logger: Logger,
@@ -45,10 +50,12 @@ public actor HubConnection {
                   retryPolicy: RetryPolicy,
                   serverTimeout: TimeInterval?,
                   keepAliveInterval: TimeInterval?,
-                  statefulReconnectBufferSize: Int?) {
+                  statefulReconnectBufferSize: Int?,
+                  refreshBeforeExpiration: TimeInterval? = nil) {
         self.serverTimeout = serverTimeout ?? HubConnection.defaultTimeout
         self.keepAliveInterval = keepAliveInterval ?? HubConnection.defaultPingInterval
         self.statefulReconnectBufferSize = statefulReconnectBufferSize ?? HubConnection.defaultStatefulReconnectBufferSize
+        self.refreshBeforeExpiration = refreshBeforeExpiration
 
         self.logger = logger
         self.retryPolicy = retryPolicy
@@ -114,6 +121,7 @@ public actor HubConnection {
         }
 
         stopping = true
+        cancelAuthenticationRefresh()
         await self.connection.setFeature(feature: ConnectionFeature.Reconnect, value: false)
 
         // In this step, there's no other start running
@@ -290,6 +298,91 @@ public actor HubConnection {
         }
     }
 
+    /// Registers a handler that is called after authentication has been refreshed, either automatically or by `refreshAuthentication()`.
+    /// The handler receives the new token lifetime in seconds, or nil if the server didn't report one.
+    public func onAuthenticationRefreshed(handler: @escaping (TimeInterval?) async -> Void) {
+        authenticationRefreshedHandlers.append(handler)
+    }
+
+    private func triggerAuthenticationRefreshedHandlers(tokenLifetime: TimeInterval?) async {
+        for handler in authenticationRefreshedHandlers {
+            await handler(tokenLifetime)
+        }
+    }
+
+    /// Registers a handler that is called when an authentication refresh fails, either automatic or by `refreshAuthentication()`.
+    /// A failed refresh doesn't close the connection and isn't retried automatically.
+    public func onAuthenticationRefreshFailed(handler: @escaping (Error) async -> Void) {
+        authenticationRefreshFailedHandlers.append(handler)
+    }
+
+    private func triggerAuthenticationRefreshFailedHandlers(error: Error) async {
+        for handler in authenticationRefreshFailedHandlers {
+            await handler(error)
+        }
+    }
+
+    /// Refreshes the authentication of the active connection without reconnecting.
+    /// Gets a new token from `HttpConnectionOptions.accessTokenFactory` and sends it to the server, which must have authentication refresh enabled.
+    ///
+    /// - Returns: The new token lifetime in seconds, or nil if the server didn't report one.
+    @discardableResult
+    public func refreshAuthentication() async throws -> TimeInterval? {
+        guard connectionStatus == .Connected, !stopping else {
+            throw SignalRError.invalidOperation("Cannot refresh authentication when the connection is not active.")
+        }
+
+        let generation = connectionGeneration
+        let tokenLifetime: TimeInterval?
+        do {
+            tokenLifetime = try await connection.refreshAuthentication()
+        } catch {
+            logger.log(level: .error, message: "Authentication refresh failed: \(error)")
+            await triggerAuthenticationRefreshFailedHandlers(error: error)
+            throw error
+        }
+
+        // The connection could have been stopped or restarted while waiting for the response
+        if connectionStatus == .Connected, !stopping, generation == connectionGeneration {
+            scheduleAuthenticationRefresh(tokenLifetime: tokenLifetime)
+        }
+        await triggerAuthenticationRefreshedHandlers(tokenLifetime: tokenLifetime)
+        return tokenLifetime
+    }
+
+    private func scheduleAuthenticationRefresh(tokenLifetime: TimeInterval?) {
+        guard let refreshBeforeExpiration = refreshBeforeExpiration, let tokenLifetime = tokenLifetime else {
+            return
+        }
+
+        cancelAuthenticationRefresh()
+
+        // Wait for at least half of the lifetime, so that short-lived tokens don't cause constant refreshes
+        let delay = max(tokenLifetime / 2, tokenLifetime - refreshBeforeExpiration)
+        logger.log(level: .debug, message: "Scheduling an authentication refresh in \(delay) seconds")
+        authenticationRefreshTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            } catch {
+                return // cancelled
+            }
+            await self?.runScheduledAuthenticationRefresh()
+        }
+    }
+
+    private func runScheduledAuthenticationRefresh() async {
+        guard !Task.isCancelled else { return }
+        // Forget the current task so that scheduling the next refresh doesn't cancel it
+        authenticationRefreshTask = nil
+        // Errors are logged and reported to the onAuthenticationRefreshFailed handlers
+        _ = try? await refreshAuthentication()
+    }
+
+    private func cancelAuthenticationRefresh() {
+        authenticationRefreshTask?.cancel()
+        authenticationRefreshTask = nil
+    }
+
     public func state() -> HubConnectionState {
         return connectionStatus
     }
@@ -338,6 +431,7 @@ public actor HubConnection {
 
     @Sendable internal func handleConnectionClose(error: Error?) async {
         logger.log(level: .information, message: "Connection closed")
+        cancelAuthenticationRefresh()
         stopDuringStartError = error ?? SignalRError.connectionAborted
 
         // Should not happen? It should either changed to stopped in another complete (which has called close handler) or in start() via throw
@@ -553,6 +647,7 @@ public actor HubConnection {
     private func completeClose(error: Error?) async {
         connectionStatus = .Stopped
         stopping = false
+        cancelAuthenticationRefresh()
         await keepAliveScheduler.stop()
         await serverTimeoutScheduler.stop()
 
@@ -578,6 +673,7 @@ public actor HubConnection {
         logger.log(level: .debug, message: "Starting HubConnection")
 
         stopDuringStartError = nil
+        connectionGeneration += 1
         await keepAliveScheduler.stop() // make sure to stop the keepalive scheduler
         await serverTimeoutScheduler.stop() // make sure to stop the server timeout scheduler
 
@@ -662,6 +758,8 @@ public actor HubConnection {
                 await self.connection.stop(error: SignalRError.serverTimeout(self.serverTimeout))
             }
 
+            let initialTokenLifetime = await connection.initialTokenLifetime
+
             guard stopDuringStartError == nil else {
                 throw stopDuringStartError!
             }
@@ -670,6 +768,7 @@ public actor HubConnection {
             // Either the error throw by stopDuringStartError, either it's connected status so `handleConnectionClose` can call reconnect there.
 
             connectionStatus = .Connected
+            scheduleAuthenticationRefresh(tokenLifetime: initialTokenLifetime)
 
             logger.log(level: .debug, message: "Handshake completed")
         } catch {

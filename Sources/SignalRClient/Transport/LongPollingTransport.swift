@@ -7,6 +7,7 @@ actor LongPollingTransport: Transport {
     let httpClient: HttpClient
     let logger: Logger
     var options: HttpConnectionOptions
+    private let authenticationRefresh: (@Sendable () async throws -> Void)?
 
     var url: String?
     var running: Bool
@@ -16,12 +17,14 @@ actor LongPollingTransport: Transport {
     var onCloseHandler: OnCloseHander?
 
     init(
-        httpClient: HttpClient, logger: Logger, options: HttpConnectionOptions
+        httpClient: HttpClient, logger: Logger, options: HttpConnectionOptions,
+        authenticationRefresh: (@Sendable () async throws -> Void)? = nil
     ) {
         self.httpClient = httpClient
         self.options = options
         self.running = false
         self.logger = logger
+        self.authenticationRefresh = authenticationRefresh
     }
 
     func connect(url: String, transferFormat: TransferFormat) async throws {
@@ -63,6 +66,7 @@ actor LongPollingTransport: Transport {
 
     func poll(pollRequest: HttpRequest) async {
         var pollRequest = pollRequest
+        var authenticationRefreshAttempted = false
         while running {
             do {
                 pollRequest.appendDateInUrl()
@@ -74,6 +78,29 @@ actor LongPollingTransport: Transport {
 
                 let (message, response) = try await httpClient.send(
                     request: pollRequest)
+
+                if let authenticationRefresh = authenticationRefresh,
+                   isAuthenticationRefreshRequired(message: message, response: response) {
+                    if authenticationRefreshAttempted {
+                        // The refresh didn't help, don't keep trying
+                        throw SignalRError.unexpectedResponseCode(response.statusCode)
+                    }
+                    logger.log(
+                        level: .debug,
+                        message:
+                        "(LongPolling transport) The server requires an authentication refresh before polling can continue."
+                    )
+                    authenticationRefreshAttempted = true
+                    do {
+                        try await authenticationRefresh()
+                    } catch {
+                        // Don't let a timeout be mistaken for a poll timeout
+                        self.closeError = error
+                        self.running = false
+                    }
+                    continue
+                }
+                authenticationRefreshAttempted = false
 
                 if response.statusCode == 204 {
                     logger.log(
@@ -139,6 +166,15 @@ actor LongPollingTransport: Transport {
             await raiseClose()
         }
 
+    }
+
+    private func isAuthenticationRefreshRequired(message: StringOrData, response: HttpResponse) -> Bool {
+        struct ErrorResponse: Decodable {
+            var error: String?
+        }
+        guard response.statusCode == 409 else { return false }
+        let errorResponse = try? JSONDecoder().decode(ErrorResponse.self, from: message.converToData())
+        return errorResponse?.error == "authentication_refresh_required"
     }
 
     func send(_ requestData: StringOrData) async throws {

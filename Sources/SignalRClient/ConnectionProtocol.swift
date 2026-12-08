@@ -1,6 +1,8 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+import Foundation
+
 enum ConnectionFeature: String, CaseIterable {
     case Reconnect = "reconnect"
     case Resend = "resend"
@@ -16,4 +18,8 @@ protocol ConnectionProtocol: AnyObject, Sendable {
     var inherentKeepAlive: Bool { get async }
     var features: [ConnectionFeature: Any] { get async }
     func setFeature(feature: ConnectionFeature, value: Any) async
+    // The access token lifetime from the negotiate response, nil if the server didn't report one
+    var initialTokenLifetime: TimeInterval? { get async }
+    // Returns the new access token lifetime, nil if the server didn't report one
+    func refreshAuthentication() async throws -> TimeInterval?
 }
