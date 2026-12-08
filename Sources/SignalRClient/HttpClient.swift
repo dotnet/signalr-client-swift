@@ -114,6 +114,17 @@ actor AccessTokenHttpClient: HttpClient {
         self.accessTokenFactory = factory
     }
 
+    func updateAccessToken(_ accessToken: String?) {
+        self.accessToken = accessToken
+    }
+
+    // Sends the request as is, without using or changing the cached access token
+    func sendWithoutAccessToken(request: HttpRequest) async throws -> (
+        StringOrData, HttpResponse
+    ) {
+        return try await innerClient.send(request: request)
+    }
+
     public func send(request: HttpRequest) async throws -> (
         StringOrData, HttpResponse
     ) {

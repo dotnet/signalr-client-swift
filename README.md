@@ -182,6 +182,34 @@ let connection = HubConnectionBuilder()
     .build()
 ```
 
+## Refresh authentication
+
+When a hub closes connections on authentication expiration, the client can send a new access token to the server without reconnecting. This requires ASP.NET Core 11 or later, with authentication refresh enabled on the hub endpoint.
+
+Call `withAuthenticationRefresh()` to refresh automatically before the token expires. The new token comes from `accessTokenFactory`, so it must return a token with a later expiration.
+
+```swift
+var options = HttpConnectionOptions()
+options.accessTokenFactory = { try await getAccessToken() }
+
+let connection = HubConnectionBuilder()
+    .withUrl(url: "https://your-signalr-server", options: options)
+    .withAuthenticationRefresh(refreshBeforeExpiration: 60) // seconds, the default is 300
+    .build()
+
+await connection.onAuthenticationRefreshed { tokenLifetime in
+    // tokenLifetime is in seconds, or nil if the server didn't report it
+}
+
+await connection.onAuthenticationRefreshFailed { error in
+    // the connection stays open until the current token expires, and the refresh isn't retried automatically
+}
+```
+
+If the token lifetime is less than twice `refreshBeforeExpiration`, the refresh happens halfway through the token lifetime instead.
+
+You can also refresh at any time with `try await connection.refreshAuthentication()`.
+
 ## Configure timeout and keep-alive options
 
 | Options | Default Value | Description |
@@ -220,6 +248,7 @@ let connection = HubConnectionBuilder()
 | JSON Protocol                   |✅|
 | MessagePack Protocol            |✅|
 | Client Results                  |✅|
+| Authentication Refresh          |✅|
 
 # Code of Conduct
 

@@ -43,6 +43,7 @@ struct NegotiateResponse: Decodable {
     var accessToken: String?
     var error: String?
     var useStatefulReconnect: Bool?
+    var tokenLifetimeSeconds: Double?
 
     enum CodingKeys: String, CodingKey {
         case connectionId
@@ -53,7 +54,14 @@ struct NegotiateResponse: Decodable {
         case accessToken
         case error
         case useStatefulReconnect
+        case tokenLifetimeSeconds
     }
+}
+
+// Both properties are optional, an empty object is a valid response
+struct AuthenticationRefreshResponse: Decodable {
+    var accessToken: String?
+    var tokenLifetimeSeconds: Double?
 }
 
 struct AvailableTransport: Decodable {
@@ -71,6 +79,7 @@ struct AvailableTransport: Decodable {
 actor HttpConnection: ConnectionProtocol {
     // MARK: - Properties
     private let negotiationRedirectionLimit = 100
+    private static let connectionTokenHeader = "X-SignalR-Connection-Token"
 
     private var connectionState: ConnectionState = .disconnected
     private var connectionStartedSuccessfully: Bool = false
@@ -83,10 +92,13 @@ actor HttpConnection: ConnectionProtocol {
     private var stopError: Error?
     private var accessTokenFactory: (@Sendable () async throws -> String?)?
     private var inherentKeepAlivePrivate: Bool = false
+    private var connectionToken: String?
+    private var usesServerAccessToken: Bool = false
 
     public var features: [ConnectionFeature: Any] = [:]
     public var baseUrl: String
     public var connectionId: String?
+    private(set) var initialTokenLifetime: TimeInterval?
     public var inherentKeepAlive: Bool { 
         get async {
             return inherentKeepAlivePrivate
@@ -178,7 +190,55 @@ actor HttpConnection: ConnectionProtocol {
         await stopTask?.value
     }
 
+    func refreshAuthentication() async throws -> TimeInterval? {
+        guard let connectionToken = connectionToken else {
+            throw SignalRError.invalidOperation("Cannot refresh authentication because the connection is not active or negotiation was skipped.")
+        }
+
+        // Always use the application's url and token here. If negotiate redirected us, the url and token it returned are only for the transport.
+        let refreshUrl = resolveRefreshUrl(url: baseUrl)
+        var request = HttpRequest(method: .POST, url: refreshUrl, options: options)
+        request.headers[HttpConnection.connectionTokenHeader] = connectionToken
+        let accessToken = try await options.accessTokenFactory?()
+        if let accessToken = accessToken {
+            request.headers["Authorization"] = "Bearer \(accessToken)"
+        }
+
+        logger.log(level: .debug, message: "Sending authentication refresh request: \(refreshUrl)")
+        let (message, response) = try await httpClient.sendWithoutAccessToken(request: request)
+        guard response.statusCode == 200 else {
+            throw SignalRError.unexpectedResponseCode(response.statusCode)
+        }
+        let refreshResponse = try JSONDecoder().decode(AuthenticationRefreshResponse.self, from: message.converToData())
+
+        // Don't touch the tokens if the connection was closed or restarted while waiting for the response
+        if connectionToken == self.connectionToken {
+            if let serverAccessToken = refreshResponse.accessToken, !serverAccessToken.isEmpty {
+                await useServerAccessToken(serverAccessToken)
+            } else if !usesServerAccessToken, let accessToken = accessToken {
+                await httpClient.updateAccessToken(accessToken)
+            }
+        }
+
+        return HttpConnection.tokenLifetime(seconds: refreshResponse.tokenLifetimeSeconds)
+    }
+
     // MARK: - Private Methods
+
+    // Makes the transport use an access token from a negotiate or refresh response instead of the application's token
+    private func useServerAccessToken(_ accessToken: String) async {
+        usesServerAccessToken = true
+        // Read the token on every use because an authentication refresh can replace it
+        accessTokenFactory = { [httpClient] in await httpClient.accessToken }
+        await httpClient.updateAccessToken(accessToken)
+        // The token only changes with a refresh, so there's nothing to get from a factory when a request returns 401
+        await httpClient.setAccessTokenFactory(factory: nil)
+    }
+
+    private static func tokenLifetime(seconds: Double?) -> TimeInterval? {
+        guard let seconds = seconds, seconds > 0 else { return nil }
+        return min(seconds, TimeInterval(Int32.max))
+    }
 
     private func startInternal(transferFormat: TransferFormat) async throws {
         guard connectionState == .connecting else {
@@ -186,7 +246,14 @@ actor HttpConnection: ConnectionProtocol {
         }
         closeDuringStartError = nil
         
+        // Clear everything that came from the negotiate and refresh responses of a previous connection
+        connectionToken = nil
+        initialTokenLifetime = nil
+        usesServerAccessToken = false
+        accessTokenFactory = options.accessTokenFactory
+
         var url = baseUrl
+        await httpClient.updateAccessToken(nil)
         await httpClient.setAccessTokenFactory(factory: accessTokenFactory)
 
         do {
@@ -216,8 +283,7 @@ actor HttpConnection: ConnectionProtocol {
                     if let accessToken = negotiateResponse?.accessToken {
                         // Replace the current access token factory with one that uses
                         // the returned access token
-                        accessTokenFactory = { return accessToken }
-                        await httpClient.setAccessTokenFactory(factory: accessTokenFactory)
+                        await useServerAccessToken(accessToken)
                     }
                     redirects += 1
                 } while negotiateResponse?.url != nil && redirects < negotiationRedirectionLimit
@@ -306,6 +372,11 @@ actor HttpConnection: ConnectionProtocol {
                 throw SignalRError.negotiationError("Client didn't negotiate Stateful Reconnect but the server did.")
             }
 
+            // With a redirect, this can come from a different response than the one with the connection token
+            if let tokenLifetime = HttpConnection.tokenLifetime(seconds: negotiateResponse.tokenLifetimeSeconds) {
+                initialTokenLifetime = tokenLifetime
+            }
+
             return negotiateResponse
         } catch {
             let errorMessage = "Failed to complete negotiation with the server: \(error)"
@@ -331,6 +402,8 @@ actor HttpConnection: ConnectionProtocol {
                     negotiate = try await getNegotiationResponse(url: url)
                     connectUrl = createConnectUrl(url: url, connectionToken: negotiate?.connectionToken)
                 }
+                // Long polling can require a refresh as soon as the transport starts
+                connectionToken = negotiate?.connectionToken
                 do {
                     try await startTransport(url: connectUrl, transferFormat: requestedTransferFormat)
                     connectionId = negotiate?.connectionId
@@ -430,6 +503,7 @@ actor HttpConnection: ConnectionProtocol {
         }
 
         connectionId = nil
+        connectionToken = nil
         await completeConnectionClose(error: finalError)
     }
 
@@ -475,6 +549,15 @@ actor HttpConnection: ConnectionProtocol {
         return negotiateUrlComponents.url!.absoluteString
     }
 
+    private func resolveRefreshUrl(url: String) -> String {
+        var refreshUrlComponents = URLComponents(string: url)!
+        if !refreshUrlComponents.path.hasSuffix("/") {
+            refreshUrlComponents.path += "/"
+        }
+        refreshUrlComponents.path += "refresh"
+        return refreshUrlComponents.url!.absoluteString
+    }
+
     private func createConnectUrl(url: String, connectionToken: String?) -> String {
         guard let token = connectionToken else { return url }
         var urlComponents = URLComponents(string: url)!
@@ -496,7 +579,9 @@ actor HttpConnection: ConnectionProtocol {
             let accessToken = await self.httpClient.accessToken
             return ServerSentEventTransport(httpClient: self.httpClient, accessToken: accessToken, logger: logger, options: options)
         case .longPolling:
-            return LongPollingTransport(httpClient: httpClient, logger: logger, options: options)
+            return LongPollingTransport(httpClient: httpClient, logger: logger, options: options, authenticationRefresh: { [weak self] in
+                _ = try await self?.refreshAuthentication()
+            })
         default:
             throw SignalRError.unsupportedTransport("Unkonwn transport type '\(transport)'.")
         }
