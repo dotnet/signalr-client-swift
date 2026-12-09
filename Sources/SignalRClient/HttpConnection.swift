@@ -98,7 +98,8 @@ actor HttpConnection: ConnectionProtocol {
     public var features: [ConnectionFeature: Any] = [:]
     public var baseUrl: String
     public var connectionId: String?
-    private(set) var initialTokenLifetime: TimeInterval?
+    private(set) var tokenLifetime: TimeInterval?
+    private var authenticationRefreshRequiredHandler: (@Sendable () async throws -> Void)?
     public var inherentKeepAlive: Bool { 
         get async {
             return inherentKeepAlivePrivate
@@ -190,6 +191,10 @@ actor HttpConnection: ConnectionProtocol {
         await stopTask?.value
     }
 
+    func onAuthenticationRefreshRequired(_ handler: (@Sendable () async throws -> Void)?) async {
+        authenticationRefreshRequiredHandler = handler
+    }
+
     func refreshAuthentication() async throws -> TimeInterval? {
         guard let connectionToken = connectionToken else {
             throw SignalRError.invalidOperation("Cannot refresh authentication because the connection is not active or negotiation was skipped.")
@@ -211,8 +216,11 @@ actor HttpConnection: ConnectionProtocol {
         }
         let refreshResponse = try JSONDecoder().decode(AuthenticationRefreshResponse.self, from: message.converToData())
 
+        let newTokenLifetime = HttpConnection.parseTokenLifetime(seconds: refreshResponse.tokenLifetimeSeconds)
+
         // Don't touch the tokens if the connection was closed or restarted while waiting for the response
         if connectionToken == self.connectionToken {
+            tokenLifetime = newTokenLifetime
             if let serverAccessToken = refreshResponse.accessToken, !serverAccessToken.isEmpty {
                 await useServerAccessToken(serverAccessToken)
             } else if !usesServerAccessToken, let accessToken = accessToken {
@@ -220,7 +228,15 @@ actor HttpConnection: ConnectionProtocol {
             }
         }
 
-        return HttpConnection.tokenLifetime(seconds: refreshResponse.tokenLifetimeSeconds)
+        return newTokenLifetime
+    }
+
+    private func handleAuthenticationRefreshRequired() async throws {
+        if let handler = authenticationRefreshRequiredHandler {
+            try await handler()
+        } else {
+            _ = try await refreshAuthentication()
+        }
     }
 
     // MARK: - Private Methods
@@ -235,7 +251,7 @@ actor HttpConnection: ConnectionProtocol {
         await httpClient.setAccessTokenFactory(factory: nil)
     }
 
-    private static func tokenLifetime(seconds: Double?) -> TimeInterval? {
+    private static func parseTokenLifetime(seconds: Double?) -> TimeInterval? {
         guard let seconds = seconds, seconds > 0 else { return nil }
         return min(seconds, TimeInterval(Int32.max))
     }
@@ -248,7 +264,7 @@ actor HttpConnection: ConnectionProtocol {
         
         // Clear everything that came from the negotiate and refresh responses of a previous connection
         connectionToken = nil
-        initialTokenLifetime = nil
+        tokenLifetime = nil
         usesServerAccessToken = false
         accessTokenFactory = options.accessTokenFactory
 
@@ -374,8 +390,8 @@ actor HttpConnection: ConnectionProtocol {
             }
 
             // With a redirect, this can come from a different response than the one with the connection token
-            if let tokenLifetime = HttpConnection.tokenLifetime(seconds: negotiateResponse.tokenLifetimeSeconds) {
-                initialTokenLifetime = tokenLifetime
+            if let negotiatedTokenLifetime = HttpConnection.parseTokenLifetime(seconds: negotiateResponse.tokenLifetimeSeconds) {
+                tokenLifetime = negotiatedTokenLifetime
             }
 
             return negotiateResponse
@@ -581,7 +597,7 @@ actor HttpConnection: ConnectionProtocol {
             return ServerSentEventTransport(httpClient: self.httpClient, accessToken: accessToken, logger: logger, options: options)
         case .longPolling:
             return LongPollingTransport(httpClient: httpClient, logger: logger, options: options, authenticationRefresh: { [weak self] in
-                _ = try await self?.refreshAuthentication()
+                try await self?.handleAuthenticationRefreshRequired()
             })
         default:
             throw SignalRError.unsupportedTransport("Unkonwn transport type '\(transport)'.")

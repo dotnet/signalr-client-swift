@@ -133,8 +133,8 @@ final class HttpConnectionAuthenticationRefreshTests: XCTestCase {
         let server = FakeServer(redirect: true, refreshContent: #"{"accessToken":"service2"}"#)
         let connection = createConnection(server)
         try await connection.start(transferFormat: .text)
-        let initialTokenLifetime = await connection.initialTokenLifetime
-        XCTAssertEqual(initialTokenLifetime, 3600)
+        let tokenLifetime = await connection.tokenLifetime
+        XCTAssertEqual(tokenLifetime, 3600)
         try await waitForPoll(server, authorization: "Bearer service1")
 
         _ = try await connection.refreshAuthentication()
@@ -171,6 +171,21 @@ final class HttpConnectionAuthenticationRefreshTests: XCTestCase {
         try await waitForPoll(server, authorization: "Bearer token2")
         let refreshes = await server.requests(.POST, containing: "/refresh").count
         XCTAssertEqual(refreshes, 1)
+        await connection.stop()
+    }
+
+    func testLongPollingUsesRegisteredRefreshHandler() async throws {
+        let server = FakeServer(refreshRequiredResponses: 1)
+        let connection = createConnection(server)
+        let calls = RefreshCounter()
+        await connection.onAuthenticationRefreshRequired { [weak connection] in
+            await calls.increment()
+            _ = try await connection?.refreshAuthentication()
+        }
+        try await connection.start(transferFormat: .text)
+        try await waitForPoll(server, authorization: "Bearer token2")
+        let count = await calls.value
+        XCTAssertEqual(count, 1)
         await connection.stop()
     }
 
@@ -304,7 +319,7 @@ final class HubConnectionAuthenticationRefreshTests: XCTestCase {
         let connection = MockConnection()
         let refreshed = XCTestExpectation(description: "Should refresh repeatedly")
         refreshed.expectedFulfillmentCount = 3
-        connection.initialTokenLifetime = 0.2
+        connection.tokenLifetime = 0.2
         connection.onRefreshAuthentication = {
             // Scheduling the next refresh must not cancel the current one
             try Task.checkCancellation()
@@ -324,7 +339,7 @@ final class HubConnectionAuthenticationRefreshTests: XCTestCase {
         // Not enabled, no lifetime reported, and not due yet
         for (refreshBeforeExpiration, tokenLifetime) in [(nil, 0.2), (300, nil), (TimeInterval.infinity, 3600)] as [(TimeInterval?, TimeInterval?)] {
             let connection = MockConnection()
-            connection.initialTokenLifetime = tokenLifetime
+            connection.tokenLifetime = tokenLifetime
             connection.onRefreshAuthentication = {
                 XCTFail("Should not refresh")
                 return nil
@@ -338,7 +353,7 @@ final class HubConnectionAuthenticationRefreshTests: XCTestCase {
 
     func testStopCancelsAutomaticRefresh() async throws {
         let connection = MockConnection()
-        connection.initialTokenLifetime = 0.6
+        connection.tokenLifetime = 0.6
         connection.onRefreshAuthentication = {
             XCTFail("Should not refresh")
             return nil
@@ -351,7 +366,7 @@ final class HubConnectionAuthenticationRefreshTests: XCTestCase {
 
     func testAutomaticRefreshIsScheduledAgainAfterReconnect() async throws {
         let connection = MockConnection()
-        connection.initialTokenLifetime = 3600
+        connection.tokenLifetime = 3600
         let refreshed = XCTestExpectation(description: "Should refresh after reconnect")
         connection.onRefreshAuthentication = {
             refreshed.fulfill()
@@ -360,9 +375,107 @@ final class HubConnectionAuthenticationRefreshTests: XCTestCase {
         let hubConnection = createHubConnection(connection, retryDelays: [0])
         try await start(hubConnection, connection)
 
-        connection.initialTokenLifetime = 0.2
+        connection.tokenLifetime = 0.2
         await connection.onClose?(nil)
         await fulfillment(of: [refreshed], timeout: 5)
         await hubConnection.stop()
+    }
+
+    func testRefreshRequiredByTransportCallsHandlersAndReschedules() async throws {
+        let connection = MockConnection()
+        connection.tokenLifetime = 3600
+        connection.onRefreshAuthentication = { 0.2 }
+        let hubConnection = createHubConnection(connection)
+        // Once for the transport's refresh, then for the refresh scheduled from its 0.2 second lifetime
+        let refreshed = XCTestExpectation(description: "Handlers should be called")
+        refreshed.expectedFulfillmentCount = 2
+        await hubConnection.onAuthenticationRefreshed { tokenLifetime in
+            XCTAssertEqual(tokenLifetime, 0.2)
+            refreshed.fulfill()
+        }
+        try await start(hubConnection, connection)
+
+        try await connection.onAuthenticationRefreshRequired?()
+
+        await fulfillment(of: [refreshed], timeout: 5)
+        await hubConnection.stop()
+    }
+
+    func testFailedRefreshRequiredByTransportCallsHandlers() async throws {
+        let connection = MockConnection()
+        connection.onRefreshAuthentication = { throw SignalRError.unexpectedResponseCode(403) }
+        let hubConnection = createHubConnection(connection)
+        let failed = XCTestExpectation(description: "Handler should be called")
+        await hubConnection.onAuthenticationRefreshFailed { error in
+            XCTAssertEqual(error as? SignalRError, SignalRError.unexpectedResponseCode(403))
+            failed.fulfill()
+        }
+        try await start(hubConnection, connection)
+
+        do {
+            try await connection.onAuthenticationRefreshRequired?()
+            XCTFail("Refresh should fail")
+        } catch {
+            XCTAssertEqual(error as? SignalRError, SignalRError.unexpectedResponseCode(403))
+        }
+        await fulfillment(of: [failed], timeout: 1)
+        await hubConnection.stop()
+    }
+
+    func testConcurrentRefreshesShareOneRequest() async throws {
+        let connection = MockConnection()
+        let refreshes = RefreshCounter()
+        connection.onRefreshAuthentication = {
+            await refreshes.increment()
+            try await Task.sleep(nanoseconds: 200_000_000)
+            return 60
+        }
+        let hubConnection = createHubConnection(connection, refreshBeforeExpiration: nil)
+        let handlerCalls = RefreshCounter()
+        await hubConnection.onAuthenticationRefreshed { _ in
+            await handlerCalls.increment()
+        }
+        try await start(hubConnection, connection)
+        let refreshRequired = connection.onAuthenticationRefreshRequired!
+
+        async let manual = hubConnection.refreshAuthentication()
+        async let second = hubConnection.refreshAuthentication()
+        async let required: Void = refreshRequired()
+        let tokenLifetimes = try await [manual, second]
+        try await required
+
+        XCTAssertEqual(tokenLifetimes, [60, 60])
+        let refreshCount = await refreshes.value
+        let handlerCount = await handlerCalls.value
+        XCTAssertEqual(refreshCount, 1)
+        XCTAssertEqual(handlerCount, 1)
+        await hubConnection.stop()
+    }
+
+    func testStopCancelsRefreshInFlightWithoutReportingFailure() async throws {
+        let connection = MockConnection()
+        connection.onRefreshAuthentication = {
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            return 60
+        }
+        let hubConnection = createHubConnection(connection)
+        await hubConnection.onAuthenticationRefreshFailed { _ in
+            XCTFail("A refresh cancelled by stopping isn't a failure")
+        }
+        await hubConnection.onAuthenticationRefreshed { _ in
+            XCTFail("Should not refresh")
+        }
+        try await start(hubConnection, connection)
+
+        let refresh = Task { try await hubConnection.refreshAuthentication() }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await hubConnection.stop()
+
+        do {
+            _ = try await refresh.value
+            XCTFail("Refresh should be cancelled")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
     }
 }
