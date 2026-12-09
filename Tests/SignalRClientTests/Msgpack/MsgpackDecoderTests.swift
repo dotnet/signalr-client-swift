@@ -151,6 +151,67 @@ class MsgpackDecoderTests: XCTestCase {
         }
     }
 
+    func testParseRejectsExcessiveDeclaredContainerLength() {
+        let inputs = [
+            Data([0xdd, 0x00, 0x00, 0x01, 0x00, 0xc1]),
+            Data([0xdf, 0x00, 0x00, 0x01, 0x00, 0xc1]),
+        ]
+        for input in inputs {
+            XCTAssertThrowsError(try MsgpackElement.parse(data: input)) { error in
+                guard case .some(.corruptMessage) = error as? MsgpackDecodingError else {
+                    XCTFail("Unexpected error: \(error)")
+                    return
+                }
+            }
+        }
+    }
+
+    func testParseRejectsDeeplyNestedContainers() {
+        var arrays = Data(repeating: 0x91, count: 65)
+        arrays.append(0xc0)
+        var maps = Data()
+        for _ in 0 ..< 65 {
+            maps.append(contentsOf: [0x81, 0xa0])
+        }
+        maps.append(0xc0)
+        var mixed = Data()
+        for _ in 0 ..< 33 {
+            mixed.append(contentsOf: [0x91, 0x81, 0xa0])
+        }
+        mixed.append(0xc0)
+
+        for input in [arrays, maps, mixed] {
+            XCTAssertThrowsError(try MsgpackElement.parse(data: input)) { error in
+                guard case .some(.nestingTooDeep(64)) = error as? MsgpackDecodingError else {
+                    XCTFail("Unexpected error: \(error)")
+                    return
+                }
+            }
+        }
+    }
+
+    func testParseMixedContainersAtMaximumDepth() throws {
+        var input = Data()
+        for _ in 0 ..< 32 {
+            input.append(contentsOf: [0x91, 0x81, 0xa0])
+        }
+        input.append(0xc0)
+
+        let (_, remaining) = try MsgpackElement.parse(data: input)
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
+    func testParseNestedSiblingContainers() throws {
+        var child = Data(repeating: 0x91, count: 63)
+        child.append(0xc0)
+        var input = Data([0x92])
+        input.append(child)
+        input.append(child)
+
+        let (_, remaining) = try MsgpackElement.parse(data: input)
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
     func testDecodeExt() throws {
         let data: [Int] = [
             1, 2, 4, 8, 16, 0, 1 << 8 - 1, 1 << 8, 1 << 16 - 1, 1 << 16,
