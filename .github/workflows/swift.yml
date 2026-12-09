@@ -9,18 +9,18 @@ on:
   pull_request:
     branches: [ "main", "dev" ]
 
+env:
+  DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+
 jobs:
   buildAndUnitTest:
     name: Swift on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [macos-14]
+        os: [macos-15]
     steps:
     - uses: actions/checkout@v4
-    - uses: swift-actions/setup-swift@v2
-      with:
-        swift-version: "5.10"
     - name: Get swift version
       run: swift --version
     - name: Build and Run tests
@@ -31,12 +31,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [macos-14]
+        os: [macos-15]
     steps:
     - uses: actions/checkout@v4
-    - uses: swift-actions/setup-swift@v2
-      with:
-        swift-version: "5.10"
     - name: Get swift version
       run: swift --version
     - name: Install .NET
@@ -49,10 +46,19 @@ jobs:
     - name: Start IntegrationTestServer
       working-directory: ./Tests/IntegrationTestServer
       run: |
-        dotnet run &
+        dotnet run --no-build > "$RUNNER_TEMP/integration-test-server.log" 2>&1 &
       continue-on-error: false
     - name: Wait for server to start
-      run: sleep 5
+      run: |
+        for attempt in {1..30}; do
+          if curl --silent --fail --max-time 2 --request POST \
+            "http://localhost:8080/test/negotiate?negotiateVersion=1" --output /dev/null; then
+            exit 0
+          fi
+          sleep 1
+        done
+        cat "$RUNNER_TEMP/integration-test-server.log"
+        exit 1
     - name: Run integration tests
       env:
         SIGNALR_INTEGRATION_TEST_URL: http://localhost:8080/test
