@@ -208,7 +208,9 @@ await connection.onAuthenticationRefreshFailed { error in
 
 If the token lifetime is less than twice `refreshBeforeExpiration`, the refresh happens halfway through the token lifetime instead.
 
-You can also refresh at any time with `try await connection.refreshAuthentication()`.
+You can also refresh at any time with `try await connection.refreshAuthentication()`. Only one refresh runs at a time: a refresh requested while another is in progress waits for it and gets its result.
+
+With long polling, the server can also require a refresh before the next poll. The client refreshes right away and calls the same handlers, but if that refresh fails, the connection closes.
 
 ## Configure timeout and keep-alive options
 

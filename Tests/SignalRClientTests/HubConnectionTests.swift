@@ -14,7 +14,8 @@ class MockConnection: ConnectionProtocol, @unchecked Sendable {
     var onStart: (() -> Void)?
     var onStop: ((Error?) -> Void)?
     var features: [ConnectionFeature : Any] = [:]
-    var initialTokenLifetime: TimeInterval?
+    var tokenLifetime: TimeInterval?
+    var onAuthenticationRefreshRequired: (@Sendable () async throws -> Void)?
     var onRefreshAuthentication: (() async throws -> TimeInterval?)?
 
     private(set) var startCalled = false
@@ -29,6 +30,10 @@ class MockConnection: ConnectionProtocol, @unchecked Sendable {
 
     func refreshAuthentication() async throws -> TimeInterval? {
         return try await onRefreshAuthentication?()
+    }
+
+    func onAuthenticationRefreshRequired(_ handler: (@Sendable () async throws -> Void)?) async {
+        onAuthenticationRefreshRequired = handler
     }
 
     func send(_ data: StringOrData) async throws {
