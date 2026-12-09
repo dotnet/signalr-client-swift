@@ -94,9 +94,12 @@ actor LongPollingTransport: Transport {
                     do {
                         try await authenticationRefresh()
                     } catch {
-                        // Don't let a timeout be mistaken for a poll timeout
-                        self.closeError = error
-                        self.running = false
+                        // Don't let a timeout be mistaken for a poll timeout.
+                        // If the transport was stopped meanwhile, the error is only a side effect of stopping.
+                        if self.running {
+                            self.closeError = error
+                            self.running = false
+                        }
                     }
                     continue
                 }

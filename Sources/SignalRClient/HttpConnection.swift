@@ -312,6 +312,7 @@ actor HttpConnection: ConnectionProtocol {
             logger.log(level: .error, message: "Failed to start the connection: \(error)")
             connectionState = .disconnected
             transport = nil
+            connectionToken = nil
             throw error
         }
     }
