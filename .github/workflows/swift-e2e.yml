@@ -13,19 +13,20 @@ permissions:
   id-token: write
   contents: read
 
+env:
+  DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+
 jobs:
   E2ETest:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: E2E Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [macos-14]
+        os: [macos-15]
 
     steps:
     - uses: actions/checkout@v4
-    - uses: swift-actions/setup-swift@v2
-      with:
-        swift-version: "5.10"
 
     - name: Azure login (OIDC)
       uses: azure/login@v2
@@ -50,11 +51,20 @@ jobs:
       working-directory: ./Tests/IntegrationTestServer
       env:
         Azure__SignalR__ConnectionString: "Endpoint=${{ secrets.AZURE_SIGNALR_ENDPOINT }};AuthType=azure;Version=1.0;"
-      run: dotnet run -p:DefineConstants="USE_AZURE_SIGNALR" &
+      run: dotnet run --no-build -p:DefineConstants="USE_AZURE_SIGNALR" > "$RUNNER_TEMP/integration-test-server.log" 2>&1 &
       continue-on-error: false
 
     - name: Wait for server to start
-      run: sleep 5
+      run: |
+        for attempt in {1..30}; do
+          if curl --silent --fail --max-time 2 --request POST \
+            "http://localhost:8080/test/negotiate?negotiateVersion=1" --output /dev/null; then
+            exit 0
+          fi
+          sleep 1
+        done
+        cat "$RUNNER_TEMP/integration-test-server.log"
+        exit 1
     
     - name: Run E2E tests
       env:
