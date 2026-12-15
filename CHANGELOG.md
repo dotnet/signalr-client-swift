@@ -1,5 +1,16 @@
 # Release History
 
+## 1.0.1
+
+### Bugs Fixed
+- Fix MessagePack string encoding to use the UTF-8 byte count in str headers
+- Limit MessagePack container nesting depth and validate declared container lengths when decoding
+- Fix a crash when a stream item value is null
+- Throw `SignalRError.invalidUrl` instead of crashing on malformed negotiate and connect URLs
+
+### Other Changes
+- Bound group history and validate input sizes in the AIStream sample server
+
 ## 1.0.0
 
 ### Features Added
