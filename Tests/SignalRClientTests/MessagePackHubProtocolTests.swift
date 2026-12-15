@@ -32,6 +32,37 @@ class MessagePackHubProtocolTests: XCTestCase {
         }
     }
 
+    func testParseMessagesRejectsDeeplyNestedFrame() throws {
+        var payload = Data(repeating: 0x91, count: 65)
+        payload.append(0xc0)
+        let input = try BinaryMessageFormat.write(payload)
+        let binder = TestInvocationBinder(binderTypes: [Int.self])
+
+        XCTAssertThrowsError(
+            try MessagePackHubProtocol().parseMessages(input: .data(input), binder: binder)
+        ) { error in
+            guard case .some(.nestingTooDeep(64)) = error as? MsgpackDecodingError else {
+                XCTFail("Unexpected error: \(error)")
+                return
+            }
+        }
+    }
+
+    func testParseMessagesRejectsExcessiveArrayLength() throws {
+        let payload = Data([0xdd, 0x00, 0x00, 0x01, 0x00, 0xc1])
+        let input = try BinaryMessageFormat.write(payload)
+        let binder = TestInvocationBinder(binderTypes: [Int.self])
+
+        XCTAssertThrowsError(
+            try MessagePackHubProtocol().parseMessages(input: .data(input), binder: binder)
+        ) { error in
+            guard case .some(.corruptMessage) = error as? MsgpackDecodingError else {
+                XCTFail("Unexpected error: \(error)")
+                return
+            }
+        }
+    }
+
     func testParseStreamInvocationMessage() throws {
         let data = Data([
             0x96, 0x04, 0x80, 0xa3, 0x78, 0x79, 0x7a, 0xa6, 0x6d, 0x65, 0x74,
@@ -152,6 +183,41 @@ class MessagePackHubProtocolTests: XCTestCase {
         default:
             XCTFail("Wrong encoded typed")
         }
+    }
+
+    func testCompletionMessageResultNonAsciiRoundTrip() throws {
+        // Strings whose UTF-8 byte count exceeds their grapheme count must
+        // survive a full write/parse round trip (msgpack str headers carry
+        // the byte count).
+        struct Window: Codable, Equatable {
+            let id: String
+            let title: String
+        }
+        let windows = [
+            Window(id: "win-0", title: "MyApp \u{2014} MyApp.xcworkspace"),
+            Window(id: "win-1", title: "Pull requests \u{b7} example/repo"),
+            Window(id: "win-2", title: "Good night team 🌙"),
+        ]
+        let msgpack = MessagePackHubProtocol()
+        let written = try msgpack.writeMessage(
+            message: CompletionMessage(
+                invocationId: "xyz", error: nil,
+                result: AnyEncodable(windows), headers: nil
+            )
+        )
+        guard case .data(let framed) = written else {
+            XCTFail("Wrong encoded typed")
+            return
+        }
+        let binder = TestInvocationBinder(binderTypes: [[Window].self])
+        let messages = try msgpack.parseMessages(
+            input: .data(framed), binder: binder
+        )
+        XCTAssertEqual(messages.count, 1)
+        let message = try XCTUnwrap(messages.first as? CompletionMessage)
+        XCTAssertEqual(message.invocationId, "xyz")
+        XCTAssertNil(message.error)
+        XCTAssertEqual(message.result.value as? [Window], windows)
     }
 
     func testCompletionMessageResultNoBinder() throws {

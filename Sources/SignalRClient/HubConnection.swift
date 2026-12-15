@@ -808,9 +808,9 @@ public actor HubConnection {
             return (id, tcs)
         }
 
-        func createStream() async -> (String, AsyncThrowingStream<Any, Error>) {
+        func createStream() async -> (String, AsyncThrowingStream<Any?, Error>) {
             let id = nextId()
-            let stream = AsyncThrowingStream<Any, Error> { continuation in
+            let stream = AsyncThrowingStream<Any?, Error> { continuation in
                 invocations[id] = .Stream(continuation)
             }
             return (id, stream)
@@ -850,7 +850,7 @@ public actor HubConnection {
         func setStreamItem(message: StreamItemMessage) async {
             if let invocation = invocations[message.invocationId!] {
                 if case .Stream(let continuation) = invocation {
-                    continuation.yield(message.item.value!)
+                    continuation.yield(message.item.value)
                 }
             }
         }
@@ -873,7 +873,7 @@ public actor HubConnection {
 
         private enum InvocationType {
             case Invocation(TaskCompletionSource<Any?>)
-            case Stream(AsyncThrowingStream<Any, Error>.Continuation)
+            case Stream(AsyncThrowingStream<Any?, Error>.Continuation)
         }
     }
 

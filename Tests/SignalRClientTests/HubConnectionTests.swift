@@ -1250,6 +1250,69 @@ final class HubConnectionTests: XCTestCase {
         await whenTaskWithTimeout(invokeTask, timeout: 1.0)
     }
 
+    func testStream_OptionalValues() async throws {
+        let expectation = XCTestExpectation(description: "send() should be called")
+        mockConnection.onSend = { _ in
+            expectation.fulfill()
+        }
+
+        let startTask = Task {
+            try await hubConnection.start()
+        }
+        await fulfillment(of: [expectation], timeout: 1.0)
+        await hubConnection.processIncomingData(.string(successHandshakeResponse))
+        await whenTaskWithTimeout(startTask, timeout: 1.0)
+        mockConnection.onSend = nil
+
+        let expectedResults: [String?] = ["first", nil, "last"]
+        let stream: any StreamResult<String?> = try await hubConnection.stream(method: "testMethod")
+        let receiveTask = Task {
+            var results: [String?] = []
+            for try await element in stream.stream {
+                results.append(element)
+            }
+            XCTAssertEqual(results, expectedResults)
+        }
+
+        for result in expectedResults {
+            let message = StreamItemMessage(invocationId: "1", item: AnyEncodable(result), headers: nil)
+            await hubConnection.processIncomingData(try hubProtocol.writeMessage(message: message))
+        }
+        let completion = CompletionMessage(invocationId: "1", error: nil, result: AnyEncodable(nil), headers: nil)
+        await hubConnection.processIncomingData(try hubProtocol.writeMessage(message: completion))
+
+        await whenTaskWithTimeout(receiveTask, timeout: 1.0)
+    }
+
+    func testStream_Failed_IncompatibleValue() async throws {
+        let expectation = XCTestExpectation(description: "send() should be called")
+        mockConnection.onSend = { _ in
+            expectation.fulfill()
+        }
+
+        let startTask = Task {
+            try await hubConnection.start()
+        }
+        await fulfillment(of: [expectation], timeout: 1.0)
+        await hubConnection.processIncomingData(.string(successHandshakeResponse))
+        await whenTaskWithTimeout(startTask, timeout: 1.0)
+        mockConnection.onSend = nil
+
+        let stream: any StreamResult<String> = try await hubConnection.stream(method: "testMethod")
+        let receiveTask = Task {
+            for try await _ in stream.stream {}
+        }
+
+        let message = StreamItemMessage(invocationId: "1", item: AnyEncodable(nil), headers: nil)
+        await hubConnection.processIncomingData(try hubProtocol.writeMessage(message: message))
+
+        let error = await whenTaskThrowsTimeout(receiveTask, timeout: 1.0)
+        XCTAssertEqual(error as? SignalRError, SignalRError.invalidOperation("Cannot convert the result of the invocation to the specified type."))
+
+        let completion = CompletionMessage(invocationId: "1", error: nil, result: AnyEncodable(nil), headers: nil)
+        await hubConnection.processIncomingData(try hubProtocol.writeMessage(message: completion))
+    }
+
     func testStream_Failed_WrongType() async throws {
         // Arrange
         let expectation = XCTestExpectation(description: "send() should be called")

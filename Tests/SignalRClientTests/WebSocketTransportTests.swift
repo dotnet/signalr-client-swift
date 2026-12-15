@@ -25,6 +25,16 @@ class WebSocketTransportTests: XCTestCase {
         XCTAssertTrue(mockWebSocketConnection.connectCalled)
     }
 
+    func testConnectWithMalformedUrl_Throws() async {
+        do {
+            try await webSocketTransport.connect(url: "http://[", transferFormat: .text)
+            XCTFail("connect() should throw for a malformed url")
+        } catch {
+            XCTAssertEqual(error as? SignalRError, SignalRError.invalidUrl("http://["))
+        }
+        XCTAssertFalse(mockWebSocketConnection.connectCalled)
+    }
+
     func testSend() async throws {
         let data = StringOrData.string("test message")
         try await webSocketTransport.send(data)

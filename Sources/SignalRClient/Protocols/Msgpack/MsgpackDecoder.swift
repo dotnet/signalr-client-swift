@@ -376,8 +376,14 @@ private protocol MsgpackElementLoader {
 
 // MARK: (Decoding Part) Intermediate type which implements messagepack protocol. Similar to JSonObject
 extension MsgpackElement {
+    private static let maximumNestingDepth = 64
+
     // MARK: Convert from Data to MsgpackElement
     static func parse(data: Data) throws -> (MsgpackElement, Data) {
+        return try parse(data: data, depth: 0)
+    }
+
+    private static func parse(data: Data, depth: Int) throws -> (MsgpackElement, Data) {
         try assertLength(data: data, length: 1)
         let first = data[0]
         if first <= 0x7f || first >= 0xe0 || (first >= 0xcc && first <= 0xd3) {
@@ -386,11 +392,16 @@ extension MsgpackElement {
         if (first >= 0xa0 && first <= 0xbf) || (first >= 0xd9 && first <= 0xdb) {
             return try parseString(data: data)
         }
-        if (first >= 0x80 && first <= 0x8f) || (first >= 0xde && first <= 0xdf) {
-            return try parseMap(data: data)
-        }
-        if (first >= 0x90 && first <= 0x9f) || (first >= 0xdc && first <= 0xdd) {
-            return try parseArray(data: data)
+        let isMap = (first >= 0x80 && first <= 0x8f) || (first >= 0xde && first <= 0xdf)
+        let isArray = (first >= 0x90 && first <= 0x9f) || (first >= 0xdc && first <= 0xdd)
+        if isMap || isArray {
+            guard depth < maximumNestingDepth else {
+                throw MsgpackDecodingError.nestingTooDeep(maximumNestingDepth)
+            }
+            if isMap {
+                return try parseMap(data: data, depth: depth + 1)
+            }
+            return try parseArray(data: data, depth: depth + 1)
         }
         if first >= 0xc4 && first <= 0xc6 {
             return try parseBinary(data: data)
@@ -548,7 +559,7 @@ extension MsgpackElement {
         )
     }
 
-    private static func parseMap(data: Data) throws -> (MsgpackElement, Data) {
+    private static func parseMap(data: Data, depth: Int) throws -> (MsgpackElement, Data) {
         try assertLength(data: data, length: 1)
         var length: Int = 0
         let first = data[0]
@@ -574,6 +585,10 @@ extension MsgpackElement {
             }
         }
 
+        // Every map entry requires at least one byte for the key and one for the value.
+        guard length <= remaining.count / 2 else {
+            throw MsgpackDecodingError.corruptMessage
+        }
         var map: [String: MsgpackElement] = [:]
         for _ in 0 ..< length {
             var wrappedKey: MsgpackElement
@@ -582,13 +597,13 @@ extension MsgpackElement {
                 throw MsgpackDecodingError.decodeMapKeyNotString
             }
             var value: MsgpackElement
-            (value, remaining) = try parse(data: remaining)
+            (value, remaining) = try parse(data: remaining, depth: depth)
             map[key] = value
         }
         return (MsgpackElement.map(map), remaining)
     }
 
-    private static func parseArray(data: Data) throws -> (MsgpackElement, Data) {
+    private static func parseArray(data: Data, depth: Int) throws -> (MsgpackElement, Data) {
         try assertLength(data: data, length: 1)
         var length: Int = 0
         let first = data[0]
@@ -614,11 +629,14 @@ extension MsgpackElement {
             }
         }
 
+        // Every array element requires at least one encoded byte.
+        guard length <= remaining.count else {
+            throw MsgpackDecodingError.corruptMessage
+        }
         var array: [MsgpackElement] = []
-        array.reserveCapacity(length)
         for _ in 0 ..< length {
             var value: MsgpackElement
-            (value, remaining) = try parse(data: remaining)
+            (value, remaining) = try parse(data: remaining, depth: depth)
             array.append(value)
         }
         return (MsgpackElement.array(array), remaining)
@@ -935,6 +953,7 @@ enum MsgpackDecodingError: Error, CustomStringConvertible {
     case decdoeWithUnexpectedMsgpackElement(UInt8)
     case decodeMapKeyNotString
     case corruptMessage
+    case nestingTooDeep(Int)
     case decodeStringError
     case decodeStringTooLarge(UInt32)
     case decodeBinaryTooLarge(UInt32)
@@ -962,6 +981,8 @@ enum MsgpackDecodingError: Error, CustomStringConvertible {
             return "The given string is not in utf-8 format"
         case .corruptMessage:
             return "The given data was not valid messagepack message"
+        case .nestingTooDeep(let limit):
+            return "The message exceeds the maximum nesting depth of \(limit)"
         case .decodeStringTooLarge(let length):
             return
                 "Reveived string with length \(length) which is larger than the supported max: \(Int.max)"

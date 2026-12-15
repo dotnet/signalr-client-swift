@@ -36,14 +36,20 @@ actor WebSocketTransport: Transport {
         self.logger.log(level: .debug, message: "(WebSockets transport) Connecting.")
 
         self.transferFormat = transferFormat
-        var urlComponents = URLComponents(url: URL(string: url)!, resolvingAgainstBaseURL: false)!
+        guard let parsedUrl = URL(string: url),
+              var urlComponents = URLComponents(url: parsedUrl, resolvingAgainstBaseURL: false) else {
+            throw SignalRError.invalidUrl(url)
+        }
         if urlComponents.scheme == "http" {
             urlComponents.scheme = "ws"
         } else if urlComponents.scheme == "https" {
             urlComponents.scheme = "wss"
         }
+        guard let webSocketUrl = urlComponents.url else {
+            throw SignalRError.invalidUrl(url)
+        }
 
-        var request = URLRequest(url: urlComponents.url!)
+        var request = URLRequest(url: webSocketUrl)
 
         // Add headeres
         for (key, value) in headers {

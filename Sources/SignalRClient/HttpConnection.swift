@@ -280,7 +280,7 @@ actor HttpConnection: ConnectionProtocol {
     }
 
     private func getNegotiationResponse(url: String) async throws -> NegotiateResponse {
-        let negotiateUrl = resolveNegotiateUrl(url: url)
+        let negotiateUrl = try resolveNegotiateUrl(url: url)
         logger.log(level: .debug, message: "Sending negotiation request: \(negotiateUrl)")
         do {
             let request = HttpRequest(method: .POST, url: negotiateUrl, options: options)
@@ -315,7 +315,7 @@ actor HttpConnection: ConnectionProtocol {
     }
 
     private func createTransport(url: String, requestedTransport: HttpTransportType?, negotiateResponse: NegotiateResponse?, requestedTransferFormat: TransferFormat) async throws {
-        var connectUrl = createConnectUrl(url: url, connectionToken: negotiateResponse?.connectionToken)
+        var connectUrl = try createConnectUrl(url: url, connectionToken: negotiateResponse?.connectionToken)
 
         var transportExceptions: [Error] = []
         let transports = negotiateResponse?.availableTransports ?? []
@@ -329,7 +329,7 @@ actor HttpConnection: ConnectionProtocol {
                 transport = transportInstance
                 if negotiate == nil {
                     negotiate = try await getNegotiationResponse(url: url)
-                    connectUrl = createConnectUrl(url: url, connectionToken: negotiate?.connectionToken)
+                    connectUrl = try createConnectUrl(url: url, connectionToken: negotiate?.connectionToken)
                 }
                 do {
                     try await startTransport(url: connectUrl, transferFormat: requestedTransferFormat)
@@ -452,8 +452,11 @@ actor HttpConnection: ConnectionProtocol {
         return url
     }
 
-    private func resolveNegotiateUrl(url: String) -> String {
-        var negotiateUrlComponents = URLComponents(string: url)!
+    private func resolveNegotiateUrl(url: String) throws -> String {
+        // The url may come from a negotiate redirect, so it must not be trusted.
+        guard var negotiateUrlComponents = URLComponents(string: url) else {
+            throw SignalRError.invalidUrl(url)
+        }
         if !negotiateUrlComponents.path.hasSuffix("/") {
             negotiateUrlComponents.path += "/"
         }
@@ -472,16 +475,24 @@ actor HttpConnection: ConnectionProtocol {
         }
                
         negotiateUrlComponents.queryItems = queryItems
-        return negotiateUrlComponents.url!.absoluteString
+        guard let negotiateUrl = negotiateUrlComponents.url else {
+            throw SignalRError.invalidUrl(url)
+        }
+        return negotiateUrl.absoluteString
     }
 
-    private func createConnectUrl(url: String, connectionToken: String?) -> String {
+    private func createConnectUrl(url: String, connectionToken: String?) throws -> String {
         guard let token = connectionToken else { return url }
-        var urlComponents = URLComponents(string: url)!
+        guard var urlComponents = URLComponents(string: url) else {
+            throw SignalRError.invalidUrl(url)
+        }
         var queryItems = urlComponents.queryItems ?? []
         queryItems.append(URLQueryItem(name: "id", value: token))
         urlComponents.queryItems = queryItems
-        return urlComponents.url!.absoluteString
+        guard let connectUrl = urlComponents.url else {
+            throw SignalRError.invalidUrl(url)
+        }
+        return connectUrl.absoluteString
     }
 
     private func constructTransport(transport: HttpTransportType) async throws -> Transport {
