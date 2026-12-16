@@ -15,6 +15,8 @@ actor LongPollingTransport: Transport {
     var receiving: Task<Void, Never>?
     var onReceiveHandler: OnReceiveHandler?
     var onCloseHandler: OnCloseHander?
+    private var authenticationRefreshTask: Task<Void, Never>?
+    private var authenticationRefreshContinuation: CheckedContinuation<Void, Error>?
 
     init(
         httpClient: HttpClient, logger: Logger, options: HttpConnectionOptions,
@@ -92,7 +94,7 @@ actor LongPollingTransport: Transport {
                     )
                     authenticationRefreshAttempted = true
                     do {
-                        try await authenticationRefresh()
+                        try await waitForAuthenticationRefresh(authenticationRefresh)
                     } catch {
                         // Don't let a timeout be mistaken for a poll timeout.
                         // If the transport was stopped meanwhile, the error is only a side effect of stopping.
@@ -171,6 +173,33 @@ actor LongPollingTransport: Transport {
 
     }
 
+    // Waits until the refresh completes or the transport is stopped. A refresh runs application code, which can ignore cancellation
+    // or stop the connection itself, so stopping must not have to wait for it.
+    private func waitForAuthenticationRefresh(_ authenticationRefresh: @escaping @Sendable () async throws -> Void) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            guard running else {
+                continuation.resume()
+                return
+            }
+            authenticationRefreshContinuation = continuation
+            authenticationRefreshTask = Task {
+                do {
+                    try await authenticationRefresh()
+                    completeAuthenticationRefresh(.success(()))
+                } catch {
+                    completeAuthenticationRefresh(.failure(error))
+                }
+            }
+        }
+    }
+
+    // Does nothing if the transport was stopped before the refresh completed
+    private func completeAuthenticationRefresh(_ result: Result<Void, Error>) {
+        authenticationRefreshContinuation?.resume(with: result)
+        authenticationRefreshContinuation = nil
+        authenticationRefreshTask = nil
+    }
+
     private func isAuthenticationRefreshRequired(message: StringOrData, response: HttpResponse) -> Bool {
         struct ErrorResponse: Decodable {
             var error: String?
@@ -211,6 +240,8 @@ actor LongPollingTransport: Transport {
         let triggerClose = self.running
         self.running = false
         self.receiving?.cancel()
+        authenticationRefreshTask?.cancel()
+        completeAuthenticationRefresh(.success(()))
 
         await self.receiving?.value
 

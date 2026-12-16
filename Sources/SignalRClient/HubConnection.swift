@@ -370,12 +370,14 @@ public actor HubConnection {
         } catch {
             result = .failure(error)
         }
-        if authenticationRefreshInFlight?.id == id {
+        // Stopping or losing the connection cancels the refresh and forgets it
+        let isInFlight = authenticationRefreshInFlight?.id == id
+        if isInFlight {
             authenticationRefreshInFlight = nil
         }
 
         // The connection could have been stopped or restarted while waiting for the response
-        let stillCurrent = generation == connectionGeneration && !stopping && connectionStatus != .Stopped
+        let stillCurrent = isInFlight && generation == connectionGeneration && !stopping && connectionStatus != .Stopped
         switch result {
         case .success(let tokenLifetime):
             if stillCurrent {

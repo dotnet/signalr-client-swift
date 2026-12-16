@@ -215,6 +215,73 @@ final class HttpConnectionAuthenticationRefreshTests: XCTestCase {
             XCTAssertEqual(count, 1)
         }
     }
+
+    func testLongPollingCanStopWhileRefreshIsPending() async throws {
+        let refresh = PendingRefresh()
+        let transport = LongPollingTransport(
+            httpClient: RefreshRequiredClient(), logger: Logger(logLevel: .debug, logHandler: MockLogHandler()), options: HttpConnectionOptions(),
+            authenticationRefresh: { try await refresh.wait() }
+        )
+        let closed = XCTestExpectation(description: "Transport should close")
+        closed.assertForOverFulfill = true
+        await transport.onClose { error in
+            XCTAssertNil(error)
+            closed.fulfill()
+        }
+        try await transport.connect(url: "http://example.com/hub?id=1", transferFormat: .text)
+        await fulfillment(of: [refresh.started], timeout: 5)
+
+        let stopped = XCTestExpectation(description: "Transport should stop")
+        Task {
+            try await transport.stop(error: nil)
+            stopped.fulfill()
+        }
+        await fulfillment(of: [stopped, closed], timeout: 2)
+
+        // A late failure is ignored
+        await refresh.fail(SignalRError.unexpectedResponseCode(403))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let closeError = await transport.closeError
+        XCTAssertNil(closeError)
+    }
+
+    func testRefreshThrowsForInvalidUrl() async throws {
+        let server = FakeServer()
+        let connection = createConnection(server)
+        try await connection.start(transferFormat: .text)
+        await connection.setBaseUrl("http://[invalid")
+        do {
+            _ = try await connection.refreshAuthentication()
+            XCTFail("Refresh should fail")
+        } catch {
+            XCTAssertEqual(error as? SignalRError, SignalRError.invalidUrl("http://[invalid"))
+        }
+        await connection.stop()
+    }
+}
+
+private extension HttpConnection {
+    func setBaseUrl(_ url: String) {
+        baseUrl = url
+    }
+}
+
+// A refresh that ignores cancellation, like an access token factory that wraps a callback
+private actor PendingRefresh {
+    nonisolated let started = XCTestExpectation(description: "Refresh should start")
+    private var continuation: CheckedContinuation<Void, Error>?
+
+    func wait() async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            self.continuation = continuation
+            started.fulfill()
+        }
+    }
+
+    func fail(_ error: Error) {
+        continuation?.resume(throwing: error)
+        continuation = nil
+    }
 }
 
 private actor RefreshCounter {
@@ -477,5 +544,37 @@ final class HubConnectionAuthenticationRefreshTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is CancellationError)
         }
+    }
+
+    func testConnectionLossCancelsRefreshInFlightWithoutReportingFailure() async throws {
+        let connection = MockConnection()
+        let started = XCTestExpectation(description: "Refresh should start")
+        connection.onRefreshAuthentication = {
+            started.fulfill()
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            return 60
+        }
+        let hubConnection = createHubConnection(connection, retryDelays: [1])
+        await hubConnection.onAuthenticationRefreshFailed { _ in
+            XCTFail("A refresh cancelled by losing the connection isn't a failure")
+        }
+        // Keeps the connection in the reconnecting state while the cancelled refresh completes
+        await hubConnection.onReconnecting { _ in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        try await start(hubConnection, connection)
+
+        let refresh = Task { try await hubConnection.refreshAuthentication() }
+        await fulfillment(of: [started], timeout: 5)
+        let close = Task { await connection.onClose?(nil) }
+
+        do {
+            _ = try await refresh.value
+            XCTFail("Refresh should be cancelled")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        await hubConnection.stop()
+        await close.value
     }
 }
