@@ -13,6 +13,7 @@ public class HubConnectionBuilder {
     private var url: String?
     private var retryPolicy: RetryPolicy?
     private var statefulReconnectBufferSize: Int?
+    private var refreshBeforeExpiration: TimeInterval?
     private var httpConnectionOptions: HttpConnectionOptions = HttpConnectionOptions()
 
     public init() {}
@@ -86,6 +87,18 @@ public class HubConnectionBuilder {
         return self
     }
 
+    /// Enables automatic authentication refresh. Before the access token expires, the connection gets a new token from
+    /// `HttpConnectionOptions.accessTokenFactory` and sends it to the server, without reconnecting.
+    /// This requires a server that has authentication refresh enabled and that reports the token lifetime.
+    ///
+    /// - Parameter refreshBeforeExpiration: How long before the token expires, in seconds, the refresh should happen. The default is 5 minutes.
+    ///   If the token lifetime is less than twice this value, the refresh happens halfway through the token lifetime instead.
+    public func withAuthenticationRefresh(refreshBeforeExpiration: TimeInterval = 300) -> HubConnectionBuilder {
+        precondition(refreshBeforeExpiration >= 0, "refreshBeforeExpiration must be greater than or equal to 0")
+        self.refreshBeforeExpiration = refreshBeforeExpiration
+        return self
+    }
+
 //    public func withStatefulReconnect() -> HubConnectionBuilder {
 //        return withStatefulReconnect(options: StatefulReconnectOptions())
 //    }
@@ -112,7 +125,8 @@ public class HubConnectionBuilder {
                              retryPolicy: retryPolicy,
                              serverTimeout: serverTimeout,
                              keepAliveInterval: keepAliveInterval,
-                             statefulReconnectBufferSize: statefulReconnectBufferSize)
+                             statefulReconnectBufferSize: statefulReconnectBufferSize,
+                             refreshBeforeExpiration: refreshBeforeExpiration)
     }
 }
 
