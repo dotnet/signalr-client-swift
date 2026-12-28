@@ -254,6 +254,9 @@ actor MessageBuffer {
                 continuation.resume()
             }
         }
+        // A late ack or a second close must not resume the continuations again
+        messages.removeAll()
+        nextSendIdx = 0
 
         while !dequeueContinuations.isEmpty {
             let continuation = dequeueContinuations.removeFirst()

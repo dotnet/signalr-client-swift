@@ -1398,6 +1398,132 @@ final class HubConnectionTests: XCTestCase {
         await hubConnection.processIncomingData(try hubProtocol.writeMessage(message: streamItemMessage1))
     }
 
+    func testInvoke_ConnectionLost_FailsBeforeReconnecting() async throws {
+        let connection = createHubConnection(retryDelays: [0])
+        try await startAndHandshake(connection)
+        let invokeTask = try await startPending {
+            let _: String = try await connection.invoke(method: "testMethod")
+        }
+        let voidTask = try await startPending {
+            try await connection.invoke(method: "testMethod")
+        }
+
+        completeHandshakeOnSend(connection)
+        await connection.handleConnectionClose(error: SignalRError.serverTimeout(1))
+
+        let error = await whenTaskThrowsTimeout(invokeTask, timeout: 1.0)
+        XCTAssertEqual(error as? SignalRError, SignalRError.serverTimeout(1))
+        let voidError = await whenTaskThrowsTimeout(voidTask, timeout: 1.0)
+        XCTAssertEqual(voidError as? SignalRError, SignalRError.serverTimeout(1))
+        let state = await connection.state()
+        XCTAssertEqual(state, HubConnectionState.Connected)
+    }
+
+    func testInvoke_ConnectionStopped_Fails() async throws {
+        let connection = hubConnection!
+        try await startAndHandshake(connection)
+        let invokeTask = try await startPending {
+            let _: String = try await connection.invoke(method: "testMethod")
+        }
+
+        mockConnection.onStop = { error in
+            Task { await connection.handleConnectionClose(error: error) }
+        }
+        await connection.stop()
+
+        let error = await whenTaskThrowsTimeout(invokeTask, timeout: 1.0)
+        XCTAssertEqual(error as? SignalRError, SignalRError.connectionAborted)
+    }
+
+    func testStream_ConnectionLost_Fails() async throws {
+        let connection = createHubConnection(retryDelays: [0])
+        try await startAndHandshake(connection)
+        let stream: any StreamResult<String> = try await connection.stream(method: "testMethod")
+        let streamTask = Task { for try await _ in stream.stream {} }
+
+        completeHandshakeOnSend(connection)
+        await connection.handleConnectionClose(error: nil)
+
+        let error = await whenTaskThrowsTimeout(streamTask, timeout: 1.0)
+        XCTAssertEqual(error as? SignalRError, SignalRError.connectionAborted)
+    }
+
+    func testInvoke_TaskCancelled_Throws() async throws {
+        let connection = hubConnection!
+        try await startAndHandshake(connection)
+        let invokeTask = try await startPending {
+            let _: String = try await connection.invoke(method: "testMethod")
+        }
+
+        invokeTask.cancel()
+
+        let error = await whenTaskThrowsTimeout(invokeTask, timeout: 1.0)
+        XCTAssertTrue(error is CancellationError)
+
+        // The late completion is ignored, and the connection still works
+        let late = CompletionMessage(invocationId: "1", error: nil, result: AnyEncodable("late"), headers: nil)
+        await connection.processIncomingData(try hubProtocol.writeMessage(message: late))
+        let nextTask = try await startPending {
+            let result: String = try await connection.invoke(method: "testMethod")
+            XCTAssertEqual(result, "next")
+        }
+        let next = CompletionMessage(invocationId: "2", error: nil, result: AnyEncodable("next"), headers: nil)
+        await connection.processIncomingData(try hubProtocol.writeMessage(message: next))
+        await whenTaskWithTimeout(nextTask, timeout: 1.0)
+    }
+
+    func testStatefulReconnect_connectionLostFailsInvocationWaitingForAck() async throws {
+        mockConnection.features[ConnectionFeature.Reconnect] = true
+        // Every message exceeds the buffer, so invoke() waits for an ack while sending
+        let connection = createHubConnection(retryDelays: [], statefulReconnectBufferSize: 1)
+        try await startAndHandshake(connection)
+        let invokeTask = try await startPending {
+            let _: String = try await connection.invoke(method: "testMethod")
+        }
+
+        await connection.handleConnectionClose(error: nil)
+
+        let error = await whenTaskThrowsTimeout(invokeTask, timeout: 1.0)
+        XCTAssertEqual(error as? SignalRError, SignalRError.connectionAborted)
+    }
+
+    private func createHubConnection(retryDelays: [TimeInterval], statefulReconnectBufferSize: Int? = nil) -> HubConnection {
+        return HubConnection(
+            connection: mockConnection,
+            logger: Logger(logLevel: .debug, logHandler: logHandler),
+            hubProtocol: hubProtocol,
+            retryPolicy: DefaultRetryPolicy(retryDelays: retryDelays),
+            serverTimeout: nil,
+            keepAliveInterval: nil,
+            statefulReconnectBufferSize: statefulReconnectBufferSize
+        )
+    }
+
+    private func completeHandshakeOnSend(_ connection: HubConnection) {
+        let response = successHandshakeResponse
+        mockConnection.onSend = { _ in
+            Task { await connection.processIncomingData(.string(response)) }
+        }
+    }
+
+    private func startAndHandshake(_ connection: HubConnection) async throws {
+        completeHandshakeOnSend(connection)
+        try await connection.start()
+        mockConnection.onSend = nil
+    }
+
+    // Runs the operation and returns once its message is sent
+    private func startPending(_ operation: @escaping () async throws -> Void) async throws -> Task<Void, Error> {
+        let sent = XCTestExpectation(description: "the invocation should be sent")
+        mockConnection.onSend = { _ in sent.fulfill() }
+        let task = Task { try await operation() }
+        await fulfillment(of: [sent], timeout: 1.0)
+        mockConnection.onSend = nil
+        // Let the caller get from sending to waiting
+        try await Task.sleep(for: .milliseconds(50))
+        return task
+    }
+
     func whenTaskWithTimeout(_ task: Task<Void, Error>, timeout: TimeInterval) async -> Void {
         return await whenTaskWithTimeout({ try await task.value }, timeout: timeout)
     }

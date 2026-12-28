@@ -175,10 +175,15 @@ public actor HubConnection {
         let streamIds = await invocationHandler.createClientStreamIds(count: streamArguments.count)
         let (invocationId, tcs) = await invocationHandler.create()
         let invocationMessage = InvocationMessage(target: method, arguments: AnyEncodableArray(nonstreamArguments), streamIds: streamIds, headers: nil, invocationId: invocationId)
-        logger.log(level: .debug, message: "Invoke message to target: \(method), invocationId: \(invocationId)")
-        try await sendWithProtocol(invocationMessage)
-        launchStreams(streamIds: streamIds, clientStreams: streamArguments)
-        _ = try await tcs.task()
+        do {
+            logger.log(level: .debug, message: "Invoke message to target: \(method), invocationId: \(invocationId)")
+            try await sendWithProtocol(invocationMessage)
+            launchStreams(streamIds: streamIds, clientStreams: streamArguments)
+        } catch {
+            await invocationHandler.cancel(invocationId: invocationId, error: error)
+            throw error
+        }
+        _ = try await waitForCompletion(invocationId: invocationId, tcs: tcs)
     }
 
     public func invoke<TReturn>(method: String, arguments: Any...) async throws -> TReturn {
@@ -197,10 +202,20 @@ public actor HubConnection {
             throw error
         }
 
-        if let returnVal = (try await tcs.task()) as? TReturn {
+        if let returnVal = (try await waitForCompletion(invocationId: invocationId, tcs: tcs)) as? TReturn {
             return returnVal
         } else {
             throw SignalRError.invalidOperation("Cannot convert the result of the invocation to the specified type.")
+        }
+    }
+
+    private func waitForCompletion(invocationId: String, tcs: TaskCompletionSource<Any?>) async throws -> Any? {
+        let invocationHandler = self.invocationHandler
+        return try await withTaskCancellationHandler {
+            try await tcs.task()
+        } onCancel: {
+            // The return type stays registered, the server may still send the completion and it has to be parsed.
+            Task { await invocationHandler.cancel(invocationId: invocationId, error: CancellationError()) }
         }
     }
 
@@ -359,7 +374,13 @@ public actor HubConnection {
         // 2. Connected: In this case, we should reconnect
         // 3. Reconnecting: In this case, we're in the control of previous reconnect(), let that function handle the reconnection
 
-        if (connectionStatus == .Connected) {
+        // Read the status before the await below, start() may change it in the meantime
+        let shouldReconnect = connectionStatus == .Connected
+
+        // The server keeps no state for the lost connection, so the completions can never arrive
+        await abandonConnectionState(error: error)
+
+        if (shouldReconnect) {
             do {
                 try await reconnect(error: error)
             } catch {
@@ -556,15 +577,26 @@ public actor HubConnection {
         await keepAliveScheduler.stop()
         await serverTimeoutScheduler.stop()
 
-        if (self.messageBuffer != nil) {
-            await self.messageBuffer?.close()
-            self.messageBuffer = nil
-        }
+        await abandonConnectionState(error: error)
 
         // Either throw from start(), either call close handlers
         if (startSuccessfully) {
             startSuccessfully = false
             await triggerClosedHandlers(error: error)
+        }
+    }
+
+    // Fails the pending invocations and streams, and drops the buffered messages of a connection that is lost for good.
+    private func abandonConnectionState(error: Error?) async {
+        // Closing the buffer also unblocks senders waiting for an ack. Clear it first, so that later sends don't
+        // go to a buffer that will never be resent.
+        let messageBuffer = self.messageBuffer
+        self.messageBuffer = nil
+        await messageBuffer?.close()
+
+        let invocationIds = await invocationHandler.cancelAll(error: error ?? SignalRError.connectionAborted)
+        for invocationId in invocationIds {
+            invocationBinder.removeReturnValueType(invocationId: invocationId)
         }
     }
 
@@ -864,6 +896,20 @@ public actor HubConnection {
                     continuation.finish(throwing: error)
                 }
             } 
+        }
+
+        func cancelAll(error: Error) async -> [String] {
+            let pending = invocations
+            invocations = [:]
+            for invocation in pending.values {
+                switch invocation {
+                case .Invocation(let tcs):
+                    _ = await tcs.trySetResult(.failure(error))
+                case .Stream(let continuation):
+                    continuation.finish(throwing: error)
+                }
+            }
+            return Array(pending.keys)
         }
 
         private func nextId() -> String {
